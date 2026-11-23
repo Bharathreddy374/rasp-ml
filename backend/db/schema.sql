@@ -61,6 +61,9 @@ CREATE TABLE IF NOT EXISTS session_results (
 );
 CREATE INDEX IF NOT EXISTS session_results_level_idx ON session_results (final_level, scored_at DESC);
 
+-- ml-only branch: the rules are not run, so rules_level is NULL for its sessions.
+ALTER TABLE session_results ALTER COLUMN rules_level DROP NOT NULL;
+
 -- Columns added after the first release (existing databases get them here; NULL for older rows).
 ALTER TABLE session_results ADD COLUMN IF NOT EXISTS risk_score SMALLINT;
 

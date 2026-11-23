@@ -6,9 +6,11 @@
       3. normalise    normalize.normalize()   signals -> named probes the rules and model use
      3b. integrity    integrity.evaluate()    key attestation chain + payload signature -> assurance
       4. retrieve     retrieval.retrieve()    request facts, history from the DB, config checks
-      5. rules        rules.evaluate_probes() + retrieved evidence -> rules_level
+      5. rules        NOT RUN on this branch (ml-only): no rule decides or raises the level
       6. model        scoring.ModelService    25 features -> ML level, probabilities, explanation
-      7. decide       final level, label, policy outcome per action
+      7. decide       final level = ML level; label, policy outcome per action, ML reasons.
+                      If the model cannot score (no model, too few features, error) the level is
+                      UNSCORED_LEVEL (3: step up), since nothing else can judge the device.
       8. persist      ONE transaction: session + retrievals + result
       9. respond      render() - the same shape for a fresh call, a retry and GET /v1/sessions/{id}
 """
@@ -19,7 +21,7 @@ from datetime import datetime, timezone
 from . import integrity, normalize, retrieval, rules
 from .attestation import TrustStore
 from .schema import CollectPayload, parse_timestamp
-from .scoring import ModelService, risk_score
+from .scoring import UNSCORED_LEVEL, ModelService, ml_reasons, risk_score
 from .store import Duplicate
 
 
@@ -61,27 +63,16 @@ class Pipeline:
         retrieved = timed("retrieve", lambda: retrieval.retrieve(
             self.store, self.geo, payload, req, scan_time, self.config, now, integ))
 
-        # 5. rules
-        def run_rules():
-            ev = rules.Evidence()
-            rules.evaluate_probes(norm.probes, ev)
-            for tier, code in retrieved.evidence:
-                ev.add(tier, code)
-            if norm.unmapped_alerts:
-                ev.add("C", "DV_UNMAPPED_ALERTS")
-            return ev, rules.decide_level(ev)
-        ev, rules_level = timed("rules", run_rules)
+        # 5. rules: not run on this branch. The level is the model's prediction alone.
 
         # 6. model
-        outcome = timed("model", lambda: self.model.score(norm.probes, rules_level))
+        outcome = timed("model", lambda: self.model.score(norm.probes))
 
-        # 7. decide
+        # 7. decide: final level = ML level (UNSCORED_LEVEL when the model could not score)
         retrieval.anomaly_trend(retrieved, outcome.detail.get("anomaly_pct"))   # F333 needs this session's score
-        final = self.model.final_level(rules_level, outcome)
+        final = outcome.level if outcome.level is not None else UNSCORED_LEVEL
         score, score_basis = risk_score(final, outcome)
-        reason_list = rules.reasons(ev)
-        if final > rules_level:
-            reason_list.append({"code": "ML_RISK", "tier": "ML", "text": rules.REASONS["ML_RISK"]})
+        reason_list = ml_reasons(outcome, self.model.thresholds())
         timings["total"] = round((time.perf_counter() - t0) * 1000, 2)
 
         session = {
@@ -95,9 +86,9 @@ class Pipeline:
         retrieval_row = {"server_signals": retrieved.server_signals, "not_computed": retrieved.not_computed, "history": retrieved.history,
                          "checks": retrieved.checks, "retrieval_ms": retrieved.retrieval_ms}
         result = {
-            "rules_level": rules_level, "ml_level": outcome.level, "final_level": final, "risk_score": score,
+            "rules_level": None, "ml_level": outcome.level, "final_level": final, "risk_score": score,
             "label": rules.LABELS[final], "outcome": rules.policy_outcome(payload.action, final),
-            "assurance": retrieved.keys["assurance"], "attestation": retrieved.keys["attestation"], "ml_mode": self.model.mode, "ml_status": outcome.status,
+            "assurance": retrieved.keys["assurance"], "attestation": retrieved.keys["attestation"], "ml_mode": "ml_only", "ml_status": outcome.status,
             "model_version": outcome.version, "model_data": outcome.data,
             "feature_coverage": outcome.coverage, "reasons": reason_list, "features": outcome.features,
             "ml": {**outcome.detail, "missing_features": outcome.missing, "score_basis": score_basis},

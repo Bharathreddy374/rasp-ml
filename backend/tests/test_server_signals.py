@@ -65,7 +65,6 @@ class ServerSignalsTest(unittest.TestCase):
         self.assertTrue(ss["F289"] and ss["F291"] and ss["F294"] and ss["F292"])
         self.assertFalse(ss["F293"])
         self.assertEqual(ss["F340"], 1)
-        self.assertTrue({"CX_HOSTING_IP", "CX_COUNTRY_MISMATCH"} <= codes(res))
 
     def test_home_mobile_network_is_clean(self):
         res = self.run_payload(phone(signals=QUIET), facts("49.36.10.5"))
@@ -77,7 +76,6 @@ class ServerSignalsTest(unittest.TestCase):
     def test_tor_exit(self):
         res = self.run_payload(phone(signals=QUIET), facts("52.95.0.66"))
         self.assertTrue(res["retrieved"]["server_signals"]["F293"])
-        self.assertIn("CX_TOR_EXIT", codes(res))
         self.assertGreaterEqual(res["retrieved"]["server_signals"]["F295"], 0.9)
 
     def test_private_ip_has_no_geo(self):
@@ -97,7 +95,6 @@ class ServerSignalsTest(unittest.TestCase):
         ss = res["retrieved"]["server_signals"]
         self.assertTrue(ss["F292"])
         self.assertEqual(len(ss["F298"]), 16)
-        self.assertIn("CX_PROXY_HEADERS", codes(res))
 
     def test_context_and_history_signals(self):
         self.run_payload(phone(session_id="c1", signals=QUIET))
@@ -110,19 +107,16 @@ class ServerSignalsTest(unittest.TestCase):
         self.assertIn("F363", ss)
         self.assertIn("F333", ss)                 # anomaly trend against the earlier session
         self.assertLess(abs(ss["F365"]), 60_000)  # payload age in ms
-        self.assertIn("HS_BOOT_COUNT_RESET", codes(res))
 
     def test_uptime_must_fit_the_time_that_passed(self):
         self.run_payload(phone(session_id="u1", signals=QUIET))
         res = self.run_payload(phone(session_id="u2", signals=QUIET), ctx=dict(CTX, uptime_ms=10_000_000))
         self.assertGreater(res["retrieved"]["server_signals"]["F311"], retrieval.UPTIME_DRIFT_LIMIT_S)
-        self.assertIn("HS_UPTIME_INCONSISTENT", codes(res))
 
     def test_reinstalls_on_one_phone(self):
         for i in range(4):
             res = self.run_payload(phone(session_id="r", install_id=f"i_reinstall{i:020d}", signals=QUIET))
         self.assertEqual(res["retrieved"]["server_signals"]["F326"], 3)
-        self.assertIn("HS_REINSTALLS", codes(res))
 
     def test_device_graph(self):
         for i in range(4):

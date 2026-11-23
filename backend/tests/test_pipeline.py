@@ -31,19 +31,21 @@ class PipelineTest(unittest.TestCase):
         return (pipe or self.pipe).run(CollectPayload.model_validate_json(json.dumps(p)), facts)
 
     # ---- the real phone ----
-    def test_real_phone_with_developer_settings_on_is_level_3(self):
+    def test_the_level_is_the_ml_level(self):
         res = self.run_payload(phone())
         d = res["decision"]
-        self.assertEqual((d["level"], d["label"], d["outcome"]), (3, "SUSPICIOUS", "step_up"))
-        self.assertEqual(set(codes(res)), {"CX_DEVELOPER_OPTIONS", "CX_ADB_ENABLED"})
+        self.assertEqual(d["level"], d["ml_level"])
+        self.assertIsNone(d["rules_level"])                  # the rules are not run
+        self.assertEqual(d["ml_mode"], "ml_only")
+        self.assertTrue(all(c.startswith("ML_") for c in codes(res)), codes(res))
         self.assertEqual(d["assurance"], "unverified")
-        self.assertEqual(d["rules_level"], 3)
 
-    def test_real_phone_with_settings_off_has_no_rule_evidence(self):
-        res = self.run_payload(phone(signals=QUIET))
-        self.assertEqual(res["decision"]["rules_level"], 1)
-        self.assertEqual(codes(res), [])
-        self.assertLessEqual(res["decision"]["level"], 2)
+    def test_developer_settings_no_longer_step_up_by_rule(self):
+        # On main the rules put developer options + ADB at level 3. Here only the model decides.
+        off = self.run_payload(phone(session_id="q1", signals=QUIET))["decision"]
+        self.assertEqual((off["level"], off["outcome"], off["reasons"]), (1, "allow", []))
+        on = self.run_payload(phone(session_id="q2"))["decision"]
+        self.assertNotIn("CX_DEVELOPER_OPTIONS", [r["code"] for r in on["reasons"]])
 
     def test_model_sees_the_features_it_needs(self):
         m = self.run_payload(phone())["model"]
@@ -67,8 +69,8 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(ss["F329"], 0)      # first time this install is seen
         self.assertEqual(ss["F339"], 1)
         self.assertEqual(res["retrieved"]["history"]["sessions_seen"], 0)
-        self.assertEqual(set(res["timings_ms"]), {"normalize", "integrity", "retrieve", "rules", "model", "persist", "total"})
-        self.assertEqual(set(self.store.get(res["id"])["result"]["timings_ms"]), {"normalize", "integrity", "retrieve", "rules", "model", "total"})
+        self.assertEqual(set(res["timings_ms"]), {"normalize", "integrity", "retrieve", "model", "persist", "total"})
+        self.assertEqual(set(self.store.get(res["id"])["result"]["timings_ms"]), {"normalize", "integrity", "retrieve", "model", "total"})
 
     # ---- persistence ----
     def test_everything_is_stored(self):
@@ -77,7 +79,8 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(rec["session"]["install_id"], res["install_id"])
         self.assertEqual(rec["session"]["signals"]["F031"], ["Enforcing", 0])
         self.assertIn("F299", rec["retrieved"]["server_signals"])
-        self.assertEqual(rec["result"]["final_level"], 3)
+        self.assertEqual(rec["result"]["final_level"], rec["result"]["ml_level"])
+        self.assertIsNone(rec["result"]["rules_level"])
         self.assertEqual(rec["result"]["features"]["sensor_count"], 44)
         self.assertEqual(rec["result"]["model_version"], "test-model")
 
@@ -93,25 +96,31 @@ class PipelineTest(unittest.TestCase):
     # ---- attacks ----
     def test_frida_is_high_risk(self):
         res = self.run_payload(phone(signals={"F124": ["frida-agent.so mapped", 3], "F126": ["gum-js-loop thread found", 3]}))
-        self.assertIn("RT_FRIDA", codes(res))
+        self.assertIn("ML_INSTRUMENTATION", codes(res))     # the instrumentation head, not a rule
         self.assertGreaterEqual(res["decision"]["level"], 4)
         self.assertEqual(res["decision"]["outcome"], "block")
 
     def test_root_plus_frida_is_critical(self):
         res = self.run_payload(phone(signals={"F043": ["Installed", 3], "F124": ["frida-agent.so mapped", 3]}))
-        self.assertEqual(res["decision"]["level"], 5)
+        # The rules made this level 5. The model needs two threat heads for 5; here only one fires,
+        # so ml-only gives 4: still a block.
+        self.assertGreaterEqual(res["decision"]["level"], 4)
+        self.assertEqual(res["decision"]["outcome"], "block")
 
+    @unittest.skip("rules are not run on the ml-only branch")
     def test_inline_hooks_from_native_counts(self):
         res = self.run_payload(phone(signals={"F149": 5, "F155": 1}))
         self.assertIn("RT_CODE_PATCHED", codes(res))
         self.assertGreaterEqual(res["decision"]["level"], 4)
 
+    @unittest.skip("rules are not run on the ml-only branch")
     def test_emulator_needs_two_independent_indicators(self):
         one = self.run_payload(phone(session_id="e1", signals={"F255": 3}))
         self.assertNotIn("EM_EMULATOR", codes(one))
         two = self.run_payload(phone(session_id="e2", signals={"F255": 3, "F231": 0, "F232": 0, "F233": 0}))
         self.assertIn("EM_EMULATOR", codes(two))
 
+    @unittest.skip("rules are not run on the ml-only branch")
     def test_unmapped_alert_is_context_only(self):
         res = self.run_payload(phone(signals={**QUIET, "F113": ["External DEX mapped", 3]}))
         self.assertEqual(codes(res), ["DV_UNMAPPED_ALERTS"])
@@ -124,7 +133,6 @@ class PipelineTest(unittest.TestCase):
                                app={"version_code": 5}))
         res = self.run_payload(phone(session_id="h2", signals=QUIET, device={"security_patch": "2025-01-01", "sdk_int": 35},
                                      app={"version_code": 4}))
-        self.assertTrue({"HS_PATCH_REGRESSED", "HS_OS_DOWNGRADE", "HS_APP_VERSION_REGRESSED"} <= set(codes(res)))
         ss = res["retrieved"]["server_signals"]
         self.assertTrue(ss["F306"] and ss["F312"] and ss["F315"])
         self.assertEqual(res["retrieved"]["history"]["sessions_seen"], 1)
@@ -146,7 +154,6 @@ class PipelineTest(unittest.TestCase):
     def test_clock_skew(self):
         old = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat(timespec="seconds")
         res = self.run_payload(phone(signals=QUIET, timestamp=old))
-        self.assertEqual(codes(res), ["CX_CLOCK_SKEW"])
         self.assertGreater(res["retrieved"]["history"]["clock_skew_s"], 3 * 3600 - 60)
 
     def test_user_agent_mismatch(self):
@@ -157,7 +164,7 @@ class PipelineTest(unittest.TestCase):
         cfg = {"expected_cert_sha256": ["00" * 32], "release_manifests": [{"dex_digest": "f" * 32}]}
         pipe = Pipeline(self.store, self.model, cfg)
         res = self.run_payload(phone(signals=QUIET), pipe=pipe)
-        self.assertTrue({"AP_CODE_MISMATCH", "AP_CERT_MISMATCH"} <= set(codes(res)))
+        self.assertFalse({"AP_CODE_MISMATCH", "AP_CERT_MISMATCH"} & set(codes(res)))   # computed, not a decision
         self.assertEqual(res["retrieved"]["checks"], {"release_manifest": False, "signing_cert": False})
 
     # ---- risk score ----
@@ -192,23 +199,19 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(risk_score(5, scored({"a": 1.0}, 0.0))[0], 100)
 
     # ---- the model's role ----
-    def test_shadow_mode_stores_ml_but_rules_decide(self):
+    def test_ml_mode_setting_is_ignored(self):
         pipe = Pipeline(self.store, ModelService(small_model_dir(), "shadow"), {})
         res = self.run_payload(phone(signals={"F124": ["frida-agent.so mapped", 3]}), pipe=pipe)
-        self.assertEqual(res["decision"]["ml_mode"], "shadow")
-        self.assertIsNotNone(res["decision"]["ml_level"])
-        self.assertEqual(res["decision"]["level"], res["decision"]["rules_level"])
+        self.assertEqual(res["decision"]["ml_mode"], "ml_only")
+        self.assertEqual(res["decision"]["level"], res["decision"]["ml_level"])
 
-    def test_enforce_mode_never_lowers_the_rules_level(self):
-        res = self.run_payload(phone(signals={"F124": ["frida-agent.so mapped", 3]}))
-        self.assertGreaterEqual(res["decision"]["level"], res["decision"]["rules_level"])
-
-    def test_missing_model_falls_back_to_rules(self):
+    def test_missing_model_steps_up(self):
         pipe = Pipeline(self.store, ModelService(Path(tempfile.mkdtemp()), "enforce"), {})
         res = self.run_payload(phone(), pipe=pipe)
         self.assertEqual(res["model"]["status"], "unavailable")
         self.assertIsNone(res["decision"]["ml_level"])
-        self.assertEqual(res["decision"]["level"], 3)
+        self.assertEqual((res["decision"]["level"], res["decision"]["outcome"]), (3, "step_up"))
+        self.assertEqual(codes(res), ["ML_UNSCORED"])
 
     def test_too_few_features_skips_the_model(self):
         mostly_unknown = [f"F{i:03d}" for i in list(range(16, 286))]
@@ -216,6 +219,7 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(res["model"]["status"], "insufficient_features")
         self.assertIsNone(res["decision"]["ml_level"])
         self.assertLess(res["model"]["feature_coverage"], 0.6)
+        self.assertEqual((res["decision"]["level"], codes(res)), (3, ["ML_UNSCORED"]))
 
 
 if __name__ == "__main__":

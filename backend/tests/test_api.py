@@ -42,8 +42,8 @@ class ApiTest(unittest.TestCase):
         app, store = make()
         status, body = call(app, "POST", "/v1/collect", phone())
         self.assertEqual(status, 200)
-        self.assertEqual(body["decision"]["level"], 3)
-        self.assertEqual(body["decision"]["outcome"], "step_up")
+        self.assertEqual(body["decision"]["level"], body["decision"]["ml_level"])   # ml-only: no rules
+        self.assertIsNone(body["decision"]["rules_level"])
         self.assertEqual(body["model"]["status"], "scored")
         self.assertFalse(body["duplicate"])
         self.assertEqual(len(store.list_sessions(None, None, 10)), 1)
@@ -119,7 +119,7 @@ class ApiTest(unittest.TestCase):
 
         status, listing = call(app, "GET", "/v1/sessions", headers=h)
         self.assertEqual((status, len(listing["sessions"])), (200, 1))
-        self.assertEqual(listing["sessions"][0]["final_level"], 3)
+        self.assertEqual(listing["sessions"][0]["final_level"], listing["sessions"][0]["ml_level"])
         self.assertEqual(call(app, "GET", "/v1/sessions?min_level=4", headers=h)[1]["sessions"], [])
         self.assertEqual(len(call(app, "GET", "/v1/sessions?install_id=i_admin00000000000000000000000001", headers=h)[1]["sessions"]), 1)
         self.assertEqual(call(app, "GET", "/v1/sessions?min_level=9", headers=h)[0], 422)

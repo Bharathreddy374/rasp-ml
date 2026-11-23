@@ -9,9 +9,9 @@ Contract
             run ("insufficient_features") rather than guessing from a mostly empty vector.
   output    ml_level 1-5, per-head probabilities, anomaly percentile, top contributing
             features, and the exact feature vector that was scored (stored with the session)
-  mode      ML_MODE=enforce  final level = max(rules, ML): the model can raise risk,
-                             never lower what the rules found (default)
-            ML_MODE=shadow   the model is scored and stored, the rules alone decide
+  mode      ml-only branch: the rules are not run and the final level IS the ML level
+            (UNSCORED_LEVEL when the model cannot score). ML_MODE is ignored here; on main,
+            enforce = max(rules, ML) and shadow = rules alone.
 
 The shipped model is trained on SYNTHETIC data (train_shadow.py). Its scores validate the
 pipeline; they are not measured accuracy until it is retrained on collected sessions.
@@ -72,7 +72,10 @@ class ModelService:
             "evaluation": self.report,
         }
 
-    def score(self, probes: dict, rules_level: int) -> ModelOutcome:
+    def thresholds(self) -> dict:
+        return dict(self.models.thresholds) if self.models else {}
+
+    def score(self, probes: dict, rules_level: int | None = None) -> ModelOutcome:
         vector = extract({"probes": probes})
         feats = {n: (None if isinstance(v, float) and math.isnan(v) else v) for n, v in zip(FEATURES, vector)}
         missing = [n for n, v in feats.items() if v is None]
@@ -90,9 +93,10 @@ class ModelService:
             log.exception("model scoring failed")
             out.status, out.detail = "error", {"error": type(exc).__name__}
             return out
-        ml_risky = result["ml_level"] >= 4 or result["anomaly_pct"] >= 99.5
-        result["agreement"] = ("agree" if ml_risky == (rules_level >= 4)
-                               else "ml_only" if ml_risky else "rules_only")
+        if rules_level is not None:   # no rules on the ml-only branch: nothing to agree with
+            ml_risky = result["ml_level"] >= 4 or result["anomaly_pct"] >= 99.5
+            result["agreement"] = ("agree" if ml_risky == (rules_level >= 4)
+                                   else "ml_only" if ml_risky else "rules_only")
         out.status, out.level, out.detail = "scored", result["ml_level"], result
         return out
 
@@ -100,6 +104,35 @@ class ModelService:
         if self.mode == "enforce" and outcome.level is not None:
             return max(rules_level, outcome.level)
         return rules_level
+
+
+# ml-only branch: the level used when the model cannot score (no model, too few features, an
+# error). Nothing else judges the device then, so it is neither allowed nor blocked: step up.
+UNSCORED_LEVEL = 3
+
+
+def ml_reasons(outcome: ModelOutcome, thresholds: dict) -> list[dict]:
+    """Why the model chose its level, as reasons in the same shape the rules used to give."""
+    from .ml import FEATURE_LABELS, HEAD_LABELS
+    if outcome.status != "scored":
+        return [{"code": "ML_UNSCORED", "tier": "ML",
+                 "text": f"Model could not score ({outcome.status}); level {UNSCORED_LEVEL} by default."}]
+    d, out = outcome.detail, []
+    for head, p in sorted(d.get("heads", {}).items(), key=lambda kv: -kv[1]):
+        if p >= thresholds.get(head, 0.5):
+            out.append({"code": "ML_" + head.upper(), "tier": "ML",
+                        "text": f"{HEAD_LABELS.get(head, head)} predicted: probability {p:.2f} "
+                                f"(threshold {thresholds.get(head, 0.5):.2f})."})
+    pct = float(d.get("anomaly_pct", 0))
+    if pct >= 97:
+        out.append({"code": "ML_ANOMALY", "tier": "ML",
+                    "text": f"Unusual device: anomaly percentile {pct:.1f} (level 2 from 97, level 3 from 99.5)."})
+    if out:
+        drivers = ", ".join(f"{FEATURE_LABELS.get(e['feature'], e['feature'])}={e['value']}"
+                            for e in d.get("explanation", [])[:3])
+        if drivers:
+            out.append({"code": "ML_DRIVERS", "tier": "ML", "text": f"Main features behind it: {drivers}."})
+    return out
 
 
 # Each trust level owns a fixed band of the 0-100 risk score, so the score never contradicts

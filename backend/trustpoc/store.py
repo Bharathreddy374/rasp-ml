@@ -568,7 +568,9 @@ class MemoryStore:
 
     def training_features(self, max_rules_level: int, limit: int) -> list[dict]:
         with self._lock:
-            rows = [r for r in self._rows.values() if r["result"]["rules_level"] <= max_rules_level]
+            # like SQL: a NULL rules_level (ml-only sessions) never counts as low-risk training data
+            rows = [r for r in self._rows.values()
+                    if r["result"]["rules_level"] is not None and r["result"]["rules_level"] <= max_rules_level]
         return [{"features": r["result"]["features"], "rules_level": r["result"]["rules_level"],
                  **{k: r["session"].get(k) for k in ("install_id", "session_id", "action", "device", "app",
                                                      "signals", "unknown", "failed_groups")}}

@@ -50,7 +50,7 @@ class Settings:
     db_schema: str = "public"
     admin_token: str = ""
     collect_api_key: str = ""
-    ml_mode: str = "enforce"                # enforce | shadow
+    ml_mode: str = "enforce"                # ignored on the ml-only branch: the model alone decides
     trust_proxy: bool = False
     max_body_kb: int = 256
     edge_secret: str = ""
@@ -139,7 +139,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         await run_in_threadpool(store.migrate)  # fail fast: the service must not start without its tables
-        log.info("ready: store=%s model=%s mode=%s", s.store, "loaded" if model.models else "missing", model.mode)
+        log.info("ready: store=%s model=%s mode=ml_only (no rules)", s.store, "loaded" if model.models else "missing")
         yield
 
     app = FastAPI(title="Device trust collector", version="3.0", lifespan=lifespan,
@@ -163,7 +163,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
     def health():
         db = store.ping()
         body = {"status": "ok" if db else "degraded", "database": "ok" if db else "unreachable",
-                "model": "loaded" if model.models else "missing", "ml_mode": model.mode, "geo_data": geo.available}
+                "model": "loaded" if model.models else "missing", "ml_mode": "ml_only", "geo_data": geo.available}
         if not db:
             raise HTTPException(503, body)
         return body
