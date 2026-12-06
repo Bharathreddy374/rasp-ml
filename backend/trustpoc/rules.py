@@ -70,6 +70,22 @@ REASONS = {
     "AT_SOFTWARE_KEY": "The install key is software-backed, not in secure hardware.",
     "AT_PROPS_MISMATCH": "The device's Android version or patch level disagrees with its hardware attestation.",
     "AT_LOCK_STATE_CHANGED": "The bootloader lock state changed since this install's last session.",
+    # app shield (shield.py)
+    "SH_PATH_DISAGREE": "The same fact gave different answers through libc, raw system calls and Java (a hiding hook).",
+    "SH_ROOT_FILES": "Root files exist on the device (seen by raw system calls).",
+    "SH_KERNEL_ROOT": "The kernel identifies itself as a root kernel (KernelSU / APatch).",
+    "SH_KERNELSU": "The kernel answered KernelSU's private interface.",
+    "SH_SELINUX_DOMAIN": "The app runs in an unexpected SELinux domain.",
+    "SH_HOOK": "Instrumentation (Frida / Xposed) found in the app process.",
+    "SH_TAMPER": "The app's guard threads saw its native code change.",
+    "SH_CODE_PROOF_FAIL": "The code the app executes is not the registered release build.",
+    "SH_MISSING": "A shielded app version sent no shield report (the shield was removed or blocked).",
+    "SH_UNKNOWN_BUILD": "The app's native build is not a registered release build.",
+    "SH_HIDDEN_LIBRARY": "Executable libraries mapped that the dynamic linker does not know.",
+    "SH_RWX_MEMORY": "Writable and executable memory in the app process.",
+    "SH_GUARD_STALLED": "One of the app's guard threads stopped running.",
+    "SH_TMPFS_ON_SYSTEM": "A tmpfs is mounted over a system path.",
+    "AT_FACTORY_KEYBOX": "Factory attestation key on a device that must use remotely provisioned keys (likely a leaked keybox).",
     # ML
     "ML_RISK": "The ML model scored a higher risk than the rules.",
 }
@@ -86,6 +102,9 @@ FAMILY = {
     "AT_REVOKED": "integrity", "AT_KEY_SHARED": "integrity",
     "AT_BOOTLOADER_UNLOCKED": "root", "AT_BOOT_REGRESSED": "root",
     "AT_APP_CERT_MISMATCH": "app", "AT_PACKAGE_MISMATCH": "app",
+    "SH_PATH_DISAGREE": "instrumentation", "SH_HOOK": "instrumentation", "SH_TAMPER": "instrumentation",
+    "SH_ROOT_FILES": "root", "SH_KERNEL_ROOT": "root", "SH_KERNELSU": "root", "SH_SELINUX_DOMAIN": "root",
+    "SH_CODE_PROOF_FAIL": "app", "SH_MISSING": "app", "AT_FACTORY_KEYBOX": "integrity",
 }
 
 ROOT_MANAGER_PACKAGES = {

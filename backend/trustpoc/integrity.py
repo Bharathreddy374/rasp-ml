@@ -73,6 +73,7 @@ class Integrity:
     ca_fp: str | None = None
     nonce: str | None = None
     trustworthy: bool = False            # chain claims can be relied on (history comparisons use them)
+    key_kind: str | None = None          # rkp | factory (only when the chain is trustworthy)
 
 
 def _patch_yyyymm(text: str) -> int | None:
@@ -99,6 +100,7 @@ def evaluate(payload, raw_body: bytes, signature_b64: str | None, trust: TrustSt
     chain = verify_chain(block.chain, trust)
     out.key_fp, out.ca_fp = chain.key_fp, chain.ca_fp
     out.trustworthy = chain.trustworthy
+    out.key_kind = chain.key_kind if chain.trustworthy else None
     sig["F001"] = chain.chain_valid and chain.root_trusted
     if chain.revocation_checked:
         sig["F002"] = chain.revoked

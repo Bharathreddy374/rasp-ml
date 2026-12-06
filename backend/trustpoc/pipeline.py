@@ -5,18 +5,21 @@
       2. de-duplicate (install_id, session_id) seen before? -> return the stored result
       3. normalise    normalize.normalize()   signals -> named probes the rules and model use
      3b. integrity    integrity.evaluate()    key attestation chain + payload signature -> assurance
+     3c. shield       shield.evaluate()       the app shield's raw answers compared, proof of code checked
       4. retrieve     retrieval.retrieve()    request facts, history from the DB, config checks
       5. rules        rules.evaluate_probes() + retrieved evidence -> rules_level
       6. model        scoring.ModelService    25 features -> ML level, probabilities, explanation
       7. decide       final level, label, policy outcome per action
       8. persist      ONE transaction: session + retrievals + result
-      9. respond      render() - the same shape for a fresh call, a retry and GET /v1/sessions/{id}
+      9. respond      render() - the same shape for a fresh call, a retry and GET /v1/sessions/{id},
+                      with a signed decision token (tokens.py) for the bank's business APIs
 """
 import time
 from pathlib import Path
 from datetime import datetime, timezone
 
-from . import integrity, normalize, retrieval, rules
+from . import integrity, normalize, retrieval, rules, shield
+from .tokens import Signer
 from .attestation import TrustStore
 from .schema import CollectPayload, parse_timestamp
 from .scoring import ModelService, risk_score
@@ -26,10 +29,13 @@ from .store import Duplicate
 
 class Pipeline:
     def __init__(self, store, model: ModelService, config: dict, geo=None,
-                 trust: TrustStore | None = None, challenger: integrity.Challenger | None = None):
+                 trust: TrustStore | None = None, challenger: integrity.Challenger | None = None,
+                 builds: shield.Builds | None = None, signer: Signer | None = None):
         self.store, self.model, self.config, self.geo = store, model, config, geo
         self.trust = trust or TrustStore(Path("/nonexistent"), online=False)
         self.challenger = challenger or integrity.Challenger()
+        self.builds = builds or shield.Builds()
+        self.signer = signer or Signer()
 
     def run(self, payload: CollectPayload, req: retrieval.Request, raw_body: bytes = b"") -> dict:
         t0 = time.perf_counter()
@@ -38,7 +44,7 @@ class Pipeline:
         # 2. de-duplicate: a client retry must not create a second row or a second decision
         existing = self.store.find(key.install_id, key.session_id)
         if existing:
-            return render(existing, duplicate=True)
+            return render(existing, duplicate=True, signer=self.signer)
 
         now = datetime.now(timezone.utc)
         scan_time = parse_timestamp(payload.device.scan_timestamp)
@@ -57,6 +63,12 @@ class Pipeline:
         integ = timed("integrity", lambda: integrity.evaluate(
             payload, raw_body, req.signature, self.trust, self.challenger, self.config, now))
 
+        # 3c. app shield: compare the raw answers, check the proof of code
+        sh = timed("shield", lambda: shield.evaluate(
+            payload.shield, app_version=payload.app.version_code, config=self.config,
+            secret=self.challenger.secret, builds=self.builds,
+            attested_nonce=integ.nonce if integ.present else None, chain_kind=integ.key_kind))
+
         # 4. retrieve
         retrieved = timed("retrieve", lambda: retrieval.retrieve(
             self.store, self.geo, payload, req, scan_time, self.config, now, integ))
@@ -65,7 +77,7 @@ class Pipeline:
         def run_rules():
             ev = rules.Evidence()
             rules.evaluate_probes(norm.probes, ev)
-            for tier, code in retrieved.evidence:
+            for tier, code in [*retrieved.evidence, *sh.evidence]:
                 ev.add(tier, code)
             if norm.unmapped_alerts:
                 ev.add("C", "DV_UNMAPPED_ALERTS")
@@ -93,7 +105,7 @@ class Pipeline:
             "failed_groups": payload.failed_groups, **retrieved.keys,
         }
         retrieval_row = {"server_signals": retrieved.server_signals, "not_computed": retrieved.not_computed, "history": retrieved.history,
-                         "checks": retrieved.checks, "retrieval_ms": retrieved.retrieval_ms}
+                         "checks": {**retrieved.checks, "shield": sh.summary, "shield_raw": payload.shield}, "retrieval_ms": retrieved.retrieval_ms}
         result = {
             "rules_level": rules_level, "ml_level": outcome.level, "final_level": final, "risk_score": score,
             "label": rules.LABELS[final], "outcome": rules.policy_outcome(payload.action, final),
@@ -114,19 +126,23 @@ class Pipeline:
         try:
             pk = self.store.save(session, retrieval_row, result)
         except Duplicate:  # two identical requests raced: the first one wins
-            return render(self.store.find(key.install_id, key.session_id), duplicate=True)
+            return render(self.store.find(key.install_id, key.session_id), duplicate=True, signer=self.signer)
         stored = {"session": {**session, "id": pk, "received_at": now}, "retrieved": retrieval_row, "result": result}
-        response = render(stored, duplicate=False)
+        response = render(stored, duplicate=False, signer=self.signer)
         # The stored timings end before the write; the response also reports the write and the true total.
         response["timings_ms"] = {**timings, "persist": round((time.perf_counter() - t_save) * 1000, 2),
                                   "total": round((time.perf_counter() - t0) * 1000, 2)}
         return response
 
 
-def render(record: dict, duplicate: bool) -> dict:
+def render(record: dict, duplicate: bool, signer: Signer | None = None) -> dict:
     """API response for a stored or freshly stored session."""
     s, r, x = record["session"], record["retrieved"] or {}, record["result"] or {}
     ml = x.get("ml") or {}
+    received = s["received_at"] if not isinstance(s["received_at"], str) else datetime.fromisoformat(s["received_at"])
+    token = signer.issue(session_pk=str(s["id"]), install_id=s["install_id"], action=s["action"],
+                         level=x.get("final_level"), outcome=x.get("outcome"),
+                         issued_at=received.timestamp()) if signer and x.get("final_level") else None
     return {
         "id": s["id"], "install_id": s["install_id"], "session_id": s["session_id"],
         "received_at": s["received_at"] if isinstance(s["received_at"], str) else s["received_at"].isoformat(),
@@ -138,6 +154,7 @@ def render(record: dict, duplicate: bool) -> dict:
             "attestation": x.get("attestation") or s.get("attestation"),   # stored with the session
             "rules_level": x.get("rules_level"), "ml_level": x.get("ml_level"), "ml_mode": x.get("ml_mode"),
             "reasons": x.get("reasons"),
+            "token": token, "token_expires_in": signer.ttl_s if token else None,
         },
         "model": {
             "status": x.get("ml_status"), "version": x.get("model_version"), "trained_on": x.get("model_data"),
@@ -146,6 +163,7 @@ def render(record: dict, duplicate: bool) -> dict:
             "agreement": ml.get("agreement"), "explanation": ml.get("explanation"), "features": x.get("features"),
         },
         "retrieved": {"server_signals": r.get("server_signals"), "not_computed": r.get("not_computed"), "history": r.get("history"), "checks": r.get("checks")},
+        "shield": (r.get("checks") or {}).get("shield"),
         "coverage": x.get("coverage"),
         "timings_ms": x.get("timings_ms"),
     }

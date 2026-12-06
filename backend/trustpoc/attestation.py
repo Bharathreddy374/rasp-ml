@@ -73,6 +73,7 @@ class ChainResult:
     signing_digests: list[str] = field(default_factory=list)   # hex SHA-256 of the app's signing certs
     key_fp: str | None = None          # SHA-256 of the leaf public key: identifies the install key
     ca_fp: str | None = None           # SHA-256 of the certificate that issued the leaf (attestation key)
+    key_kind: str | None = None        # rkp | factory: how the device's attestation key was provisioned
     errors: list[str] = field(default_factory=list)
     leaf_public_key: object = None
 
@@ -90,7 +91,7 @@ class ChainResult:
             "vendor_patch_level": self.vendor_patch_level,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "package_names": self.package_names, "signing_digests": self.signing_digests,
-            "key_fp": self.key_fp, "ca_fp": self.ca_fp, "errors": self.errors,
+            "key_fp": self.key_fp, "ca_fp": self.ca_fp, "key_kind": self.key_kind, "errors": self.errors,
         }
 
 
@@ -247,6 +248,7 @@ def verify_chain(chain_b64: list[str], store: TrustStore) -> ChainResult:
     res.key_fp = hashlib.sha256(_spki(certs[0])).hexdigest()
     if len(certs) > 1:
         res.ca_fp = hashlib.sha256(certs[1].public_bytes(serialization.Encoding.DER)).hexdigest()
+        res.key_kind = key_kind(certs)
     try:
         ext = certs[0].extensions.get_extension_for_oid(KEY_DESCRIPTION_OID)
         parse_key_description(ext.value.value, res)
@@ -255,6 +257,22 @@ def verify_chain(chain_b64: list[str], store: TrustStore) -> ChainResult:
     except Exception as exc:  # noqa: BLE001
         res.errors.append(f"cannot parse key description: {type(exc).__name__}")
     return res
+
+
+def key_kind(certs: list) -> str:
+    """'rkp' when the attestation key was remotely provisioned (short-lived, issued under Google's
+    "Droid CA" intermediates), 'factory' when it is a long-lived key injected at the factory - the
+    kind that leaks as "keyboxes" and is used to spoof attestation on rooted phones."""
+    def names(c):
+        return f"{c.subject.rfc4514_string()} {c.issuer.rfc4514_string()}"
+    if any("Droid CA" in names(c) for c in certs[1:]):
+        return "rkp"
+    try:
+        att = certs[1]
+        days = (att.not_valid_after_utc - att.not_valid_before_utc).days
+    except Exception:  # noqa: BLE001
+        return "factory"
+    return "rkp" if days <= 400 else "factory"
 
 
 def signature_valid(public_key, data: bytes, signature_b64: str | None) -> bool | None:

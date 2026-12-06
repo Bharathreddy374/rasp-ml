@@ -67,8 +67,8 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(ss["F329"], 0)      # first time this install is seen
         self.assertEqual(ss["F339"], 1)
         self.assertEqual(res["retrieved"]["history"]["sessions_seen"], 0)
-        self.assertEqual(set(res["timings_ms"]), {"normalize", "integrity", "retrieve", "rules", "model", "persist", "total"})
-        self.assertEqual(set(self.store.get(res["id"])["result"]["timings_ms"]), {"normalize", "integrity", "retrieve", "rules", "model", "total"})
+        self.assertEqual(set(res["timings_ms"]), {"normalize", "integrity", "shield", "retrieve", "rules", "model", "persist", "total"})
+        self.assertEqual(set(self.store.get(res["id"])["result"]["timings_ms"]), {"normalize", "integrity", "shield", "retrieve", "rules", "model", "total"})
 
     # ---- persistence ----
     def test_everything_is_stored(self):
@@ -158,7 +158,8 @@ class PipelineTest(unittest.TestCase):
         pipe = Pipeline(self.store, self.model, cfg)
         res = self.run_payload(phone(signals=QUIET), pipe=pipe)
         self.assertTrue({"AP_CODE_MISMATCH", "AP_CERT_MISMATCH"} <= set(codes(res)))
-        self.assertEqual(res["retrieved"]["checks"], {"release_manifest": False, "signing_cert": False})
+        self.assertEqual(res["retrieved"]["checks"], {"release_manifest": False, "signing_cert": False,
+                                                     "shield": {"status": "missing"}, "shield_raw": None})
 
     # ---- risk score ----
     def test_risk_score_always_sits_inside_its_level_band(self):

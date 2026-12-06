@@ -1,12 +1,19 @@
 """HTTP layer. Six endpoints, nothing else.
 
   GET  /health               liveness + database + model status                (open)
-  GET  /v1/challenge         a fresh server nonce for key attestation          (COLLECT_API_KEY if set)
+  GET  /v1/challenge         a fresh server nonce for key attestation, plus the
+                             shield's proof-of-code regions for that nonce     (COLLECT_API_KEY if set)
   POST /v1/collect           receive a rasp_collect_v2 payload, run the pipeline,
                              store everything, return the decision             (COLLECT_API_KEY if set)
   GET  /v1/sessions/{id}     one stored session: payload, retrievals, result   (admin)
   GET  /v1/sessions          list sessions, filter by install_id / min_level   (admin)
   GET  /v1/model             model card: features, thresholds, evaluation      (admin)
+  POST /v1/verify-token      for the bank's business APIs: is this decision token genuine,
+                             fresh, for this action and install? (COLLECT_API_KEY if set)
+
+RESPONSE_DETAIL=minimal (production) answers /v1/collect with only the outcome and the signed
+token, so the app (and whoever controls it) never learns which check fired. The default, full,
+returns everything for development.
 
 Admin endpoints return 403 until ADMIN_TOKEN is set; send it as `X-Admin-Token`.
 
@@ -30,6 +37,8 @@ from pydantic import ValidationError
 
 from .attestation import TrustStore
 from .integrity import Challenger
+from .shield import Builds, spec as shield_spec
+from .tokens import Signer
 from .pipeline import Pipeline
 from .geo import GeoIP, scope_of
 from .retrieval import PROXY_HEADERS, Request as RequestFacts
@@ -54,6 +63,7 @@ class Settings:
     trust_proxy: bool = False
     max_body_kb: int = 256
     edge_secret: str = ""
+    response_detail: str = "full"           # full | minimal
     data_dir: Path = BASE / "data"
     config_path: Path = BASE / "config.json"
 
@@ -65,6 +75,7 @@ class Settings:
             admin_token=e("ADMIN_TOKEN", ""), collect_api_key=e("COLLECT_API_KEY", ""),
             ml_mode=e("ML_MODE", "enforce"), trust_proxy=e("TRUST_PROXY", "0") == "1",
             max_body_kb=int(e("MAX_BODY_KB", "256")), edge_secret=e("EDGE_SECRET", ""),
+            response_detail=e("RESPONSE_DETAIL", "full"),
         )
 
 
@@ -127,14 +138,16 @@ def _rtt(value: str | None) -> float | None:
 
 def create_app(settings: Settings | None = None, store: Store | None = None,
                model: ModelService | None = None, trust: TrustStore | None = None,
-               challenger: Challenger | None = None) -> FastAPI:
+               challenger: Challenger | None = None, signer: Signer | None = None) -> FastAPI:
     s = settings or Settings.from_env()
     store = store or build_store(s)
     model = model or ModelService(s.data_dir, s.ml_mode)
     geo = GeoIP(s.data_dir / "geo")
     trust = trust or TrustStore(s.data_dir / "attestation_roots")
     challenger = challenger or Challenger()
-    pipeline = Pipeline(store, model, load_config(s.config_path), geo, trust, challenger)
+    signer = signer or Signer()
+    pipeline = Pipeline(store, model, load_config(s.config_path), geo, trust, challenger,
+                        Builds(s.data_dir / "shield_builds" if not os.environ.get("SHIELD_BUILDS_DIR") else None), signer)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -175,7 +188,8 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
     @app.get("/v1/challenge")
     def challenge(x_api_key: str | None = Header(default=None)):
         require_key(x_api_key)
-        return {"nonce": challenger.issue(), "expires_in": challenger.ttl_s}
+        nonce = challenger.issue()
+        return {"nonce": nonce, "expires_in": challenger.ttl_s, "shield": shield_spec(challenger.secret, nonce)}
 
     @app.post("/v1/collect")
     async def collect(request: Request, x_api_key: str | None = Header(default=None)):
@@ -210,7 +224,29 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         log.info("session %s install=%s level=%s (rules %s, ml %s) outcome=%s duplicate=%s",
                  result["id"], result["install_id"], d["level"], d["rules_level"], d["ml_level"],
                  d["outcome"], result["duplicate"])
+        if s.response_detail == "minimal":
+            # Layer 7: the device learns the outcome and gets the token, never which check fired.
+            return {"id": result["id"], "decision": {"outcome": d["outcome"], "action": d["action"],
+                                                    "token": d["token"], "token_expires_in": d["token_expires_in"]}}
         return result
+
+    @app.post("/v1/verify-token")
+    async def verify_token(request: Request, x_api_key: str | None = Header(default=None)):
+        """For the bank's business APIs: {"token", "action"?, "install_id"?, "consume"?}."""
+        require_key(x_api_key)
+        try:
+            body = json.loads(await request.body() or b"{}")
+            token = body["token"]
+            if not isinstance(token, str) or len(token) > 2048:
+                raise ValueError
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(422, "body must be JSON with a \"token\" string") from exc
+        out = signer.verify(token, action=body.get("action"), install_id=body.get("install_id"),
+                            consume=bool(body.get("consume")))
+        claims = out["claims"] or {}
+        return {"valid": out["valid"], "problem": out["problem"], "outcome": claims.get("out"),
+                "level": claims.get("lvl"), "action": claims.get("act"), "install_id": claims.get("iid"),
+                "session": claims.get("sid"), "expires_at": claims.get("exp")}
 
     @app.get("/v1/sessions/{pk}")
     def get_session(pk: str, x_admin_token: str | None = Header(default=None)):

@@ -22,7 +22,8 @@ class ApiTest(unittest.TestCase):
         routes = {(m, r.path) for r in app.routes if hasattr(r, "methods") for m in r.methods if m not in ("HEAD", "OPTIONS")}
         self.assertEqual(routes - {("GET", "/docs"), ("GET", "/redoc"), ("GET", "/openapi.json"), ("GET", "/docs/oauth2-redirect")}, {
             ("GET", "/health"), ("GET", "/v1/challenge"), ("POST", "/v1/collect"), ("GET", "/v1/sessions/{pk}"),
-            ("GET", "/v1/sessions"), ("GET", "/v1/model")})
+            ("GET", "/v1/sessions"), ("GET", "/v1/model"),
+        ("POST", "/v1/verify-token")})
 
     def test_health(self):
         app, _ = make()

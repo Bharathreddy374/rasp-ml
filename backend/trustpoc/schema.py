@@ -15,6 +15,7 @@ server.
       "device_context": {"sim_country", "network_country", "timezone", "locale",       (optional)
                          "network_type", "boot_count", "uptime_ms", "android_id_hash"},
       "attestation": {"nonce": "<from GET /v1/challenge>", "chain": ["<leaf>", ...]},   (optional)
+      "shield": {"paths", "mounts", "kernel_id", "hooks", "kernel", "guard", "proof", "java", ...}  (optional)
       "signals": {"F016": 0, "F018": ["release-keys", 0], ..., "battery_temp_c": 32.8},
       "unknown": ["F034", ...],
       "failed_groups": []
@@ -156,6 +157,7 @@ class CollectPayload(BaseModel):
     app: App
     device_context: DeviceContext | None = None
     attestation: Attestation | None = None
+    shield: dict[str, Any] | None = None     # raw answers of the app shield, judged by shield.py
     signals: dict[str, Any]
     unknown: list[str] = Field(default_factory=list)
     failed_groups: list[str] = Field(default_factory=list)
