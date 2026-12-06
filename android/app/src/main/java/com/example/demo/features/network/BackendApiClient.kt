@@ -7,6 +7,7 @@ import com.example.demo.features.attestation.AttestationSession
 import com.example.demo.features.attestation.InstallKey
 import com.example.demo.features.scanner.FeatureCatalogueScanner
 import com.example.demo.features.scanner.ScanSummary
+import com.example.demo.n.Shield
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -38,6 +39,11 @@ data class ModelResult(
     val modelSummary: String? = null,
     /** attested | unverified | failed: how far the backend could verify that this request came from this app on this device. */
     val assurance: String? = null,
+    /** Layer 7: the server-signed decision the bank's business APIs verify (POST /v1/verify-token). */
+    val token: String? = null,
+    val tokenExpiresIn: Int? = null,
+    /** The server's verdict on the app shield (proof of code, findings). Debug display only. */
+    val shield: JSONObject? = null,
 )
 
 data class ApiResponse(
@@ -103,10 +109,14 @@ object BackendApiClient {
             // 1. challenge + install key (also wakes a sleeping Render instance before the scan)
             var key: InstallKey.Material? = null
             var attestation: JSONObject? = null
+            var nonce: String? = null
+            var shieldSpec: JSONObject? = null
             try {
                 val (c, t) = request("GET", target.substringBefore("/v1/collect") + "/v1/challenge", null)
                 if (c in 200..299) {
-                    val nonce = JSONObject(t).getString("nonce")
+                    val challenge = JSONObject(t)
+                    nonce = challenge.getString("nonce")
+                    shieldSpec = Shield.specOf(challenge)
                     val k = InstallKey.get(host, Base64.decode(nonce, Base64.DEFAULT))
                     key = k
                     attestation = JSONObject().put("nonce", nonce)
@@ -116,9 +126,14 @@ object BackendApiClient {
                 key = null    // older collector or no usable keystore: send unattested
                 attestation = null
             }
-            // 2. scan, build, sign the exact bytes that are sent
+            // 2. scan + shield report (the proof of code answers this request's nonce), build,
+            //    sign the exact bytes that are sent
             val summary = FeatureCatalogueScanner.scanAll(context)
-            val body = CollectPayload.build(context, summary, action, attestation).toByteArray(Charsets.UTF_8)
+            val shield = runCatching {
+                Shield.collect(nonce?.let { Base64.decode(it, Base64.DEFAULT) }, shieldSpec)
+                    .apply { nonce?.let { put("nonce", it) } }
+            }.getOrNull()
+            val body = CollectPayload.build(context, summary, action, attestation, shield).toByteArray(Charsets.UTF_8)
             val signature = key?.let { runCatching { b64(it.sign(body)) }.getOrNull() }
             val (code, text) = request("POST", target, body,
                 signature?.let { mapOf("X-Rasp-Signature" to it) } ?: emptyMap())
@@ -306,6 +321,9 @@ object BackendApiClient {
             riskScore = if (d.isNull("risk_score")) null else d.optInt("risk_score"),
             modelSummary = modelSummary,
             assurance = d.optString("assurance").ifEmpty { null },
+            token = d.optString("token").ifEmpty { null },
+            tokenExpiresIn = if (d.isNull("token_expires_in")) null else d.optInt("token_expires_in"),
+            shield = json.optJSONObject("shield"),
         )
     } catch (_: Exception) {
         null

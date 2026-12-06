@@ -1,5 +1,7 @@
 package com.example.demo.features.ui
 
+import com.example.demo.BuildConfig
+
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -269,8 +271,19 @@ fun FeatureCatalogueScreen() {
                             .padding(horizontal = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(filteredSignals, key = { it.id }) { signal ->
-                            SignalItemCard(signal = signal)
+                        // Layer 7: a release build never shows which check found what.
+                        if (BuildConfig.SHOW_CHECK_DETAILS) {
+                            items(filteredSignals, key = { it.id }) { signal ->
+                                SignalItemCard(signal = signal)
+                            }
+                        } else {
+                            item {
+                                Text(
+                                    text = "Check details are hidden in release builds. The server decides; send the scan to see its outcome.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                         item {
                             Spacer(modifier = Modifier.height(24.dp))
@@ -968,6 +981,23 @@ private fun AssessmentResultCard(response: ApiResponse) {
                     )
                 }
 
+                result.shield?.let { sh ->
+                    val proof = sh.optJSONObject("proof")
+                    Text(
+                        text = "Shield: ${sh.optString("status")} · code proof ${proof?.optString("status") ?: "-"}" +
+                            " · ${sh.optJSONArray("findings")?.length() ?: 0} findings" +
+                            (sh.optString("attestation_key").takeIf { it.isNotEmpty() }?.let { " · attestation key $it" } ?: ""),
+                        style = label, color = muted
+                    )
+                }
+                result.token?.let {
+                    Text(text = "Decision token issued (valid ${result.tokenExpiresIn ?: 0} s) for the business API",
+                        style = label, color = muted)
+                }
+
+                if (!BuildConfig.SHOW_CHECK_DETAILS) {
+                    // Layer 7: the reasons stay on the server in release builds.
+                } else {
                 Text(text = "Reasons:", style = label, fontWeight = FontWeight.Bold)
                 if (result.reasons.isEmpty()) {
                     Text(text = "• No risk reasons triggered", style = small, fontSize = 11.sp, color = Color(0xFF2E7D32))
@@ -979,6 +1009,7 @@ private fun AssessmentResultCard(response: ApiResponse) {
                             color = if (r.tier == "C") Color(0xFFEF6C00) else Color(0xFFC62828)
                         )
                     }
+                }
                 }
                 Text(text = "Decision ${result.decisionId} · server ${result.serverMs} ms", style = label, color = muted)
             }

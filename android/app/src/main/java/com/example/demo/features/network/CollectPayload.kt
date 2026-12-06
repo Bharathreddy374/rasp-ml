@@ -28,6 +28,7 @@ import java.util.UUID
  *   "signals": { "F016": 0, "F018": ["release-keys", 0], ..., "battery_temp_c": 28.2 },
  *   "unknown": [ ... ], "failed_groups": [ ... ],
  *   "attestation": { "nonce", "chain": [leaf, ..., root] }       optional, see InstallKey
+ *   "shield": { paths, mounts, kernel_id, hooks, kernel, guard, proof, java, nonce }   see n/Shield.kt
  * }
  *
  * Signals listed in [PAIR_IDS] are sent as [value, risk] (risk 0 SAFE, 1 INFO, 2 SUSPICIOUS,
@@ -53,7 +54,10 @@ object CollectPayload {
         "F139", "F140", "F141", "F142", "F143", "F166", "F257", "F278", "F279", "F280", "F282",
     )
 
-    fun build(context: Context, summary: ScanSummary, action: String, attestation: JSONObject? = null): String {
+    fun build(
+        context: Context, summary: ScanSummary, action: String,
+        attestation: JSONObject? = null, shield: JSONObject? = null,
+    ): String {
         val signals = JSONObject()
         val unknown = JSONArray()
         for (s in summary.signals) {
@@ -89,6 +93,7 @@ object CollectPayload {
             .put("unknown", unknown)
             .put("failed_groups", JSONArray(summary.failedGroups))
             .apply { attestation?.let { put("attestation", it) } }
+            .apply { shield?.let { put("shield", it) } }
             .toString()
     }
 

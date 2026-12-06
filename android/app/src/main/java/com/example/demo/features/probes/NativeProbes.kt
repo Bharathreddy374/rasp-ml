@@ -2,27 +2,24 @@ package com.example.demo.features.probes
 
 import android.content.Context
 import com.example.demo.features.model.RiskLevel
+import com.example.demo.n.N
+import com.example.demo.n.Shield
 import com.example.demo.features.model.SignalResult
 import com.example.demo.features.probes.support.measured
 import com.example.demo.features.probes.support.unknown
 import org.json.JSONObject
 
 /**
- * Bridge to libtrustprobe (app/src/main/cpp/trustprobe.c). The native report is taken once per
+ * Bridge to libcore (app/src/main/cpp/trustprobe.cpp, bound to [N]). The native report is taken once per
  * scan ([begin]) and turned into catalogue signals on request ([signal]). If the library cannot
  * load, every native signal is reported as unknown.
  */
 object NativeProbes {
 
-    private val loaded: Boolean = try {
-        System.loadLibrary("trustprobe")
-        true
-    } catch (_: Throwable) {
-        false
-    }
+    private val loaded: Boolean get() = Shield.loaded
 
-    @JvmStatic private external fun report(): String?
-    @JvmStatic private external fun nop()
+    private fun report(): String? = N.a()
+    private fun nop() = N.b()
 
     @Volatile private var data: JSONObject? = null
     @Volatile private var jniRoundTripNs: Long? = null
