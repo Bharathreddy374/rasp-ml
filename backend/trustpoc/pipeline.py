@@ -141,8 +141,10 @@ def render(record: dict, duplicate: bool, signer: Signer | None = None) -> dict:
     ml = x.get("ml") or {}
     received = s["received_at"] if not isinstance(s["received_at"], str) else datetime.fromisoformat(s["received_at"])
     token = signer.issue(session_pk=str(s["id"]), install_id=s["install_id"], action=s["action"],
-                         level=x.get("final_level"), outcome=x.get("outcome"),
-                         issued_at=received.timestamp()) if signer and x.get("final_level") else None
+                         level=x.get("final_level"), outcome=x.get("outcome"), issued_at=received.timestamp(),
+                         # bound to the install key only when that key's attestation was verified
+                         key_fp=s.get("attest_key_fp") if (x.get("assurance") or s.get("assurance")) == "attested" else None,
+                         ) if signer and x.get("final_level") else None
     return {
         "id": s["id"], "install_id": s["install_id"], "session_id": s["session_id"],
         "received_at": s["received_at"] if isinstance(s["received_at"], str) else s["received_at"].isoformat(),

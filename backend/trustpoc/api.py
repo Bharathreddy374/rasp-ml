@@ -232,7 +232,9 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
 
     @app.post("/v1/verify-token")
     async def verify_token(request: Request, x_api_key: str | None = Header(default=None)):
-        """For the bank's business APIs: {"token", "action"?, "install_id"?, "consume"?}."""
+        """For the bank's business APIs: {"token", "action"?, "install_id"?, "key_fp"?, "consume"?}.
+        key_fp: SHA-256 thumbprint of the key that signed the business request; the token must
+        have been issued to that same attested install key."""
         require_key(x_api_key)
         try:
             body = json.loads(await request.body() or b"{}")
@@ -242,11 +244,11 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         except (ValueError, KeyError, TypeError) as exc:
             raise HTTPException(422, "body must be JSON with a \"token\" string") from exc
         out = signer.verify(token, action=body.get("action"), install_id=body.get("install_id"),
-                            consume=bool(body.get("consume")))
+                            key_fp=body.get("key_fp"), consume=bool(body.get("consume")))
         claims = out["claims"] or {}
         return {"valid": out["valid"], "problem": out["problem"], "outcome": claims.get("out"),
                 "level": claims.get("lvl"), "action": claims.get("act"), "install_id": claims.get("iid"),
-                "session": claims.get("sid"), "expires_at": claims.get("exp")}
+                "session": claims.get("sid"), "expires_at": claims.get("exp"), "key_bound": bool(claims.get("kfp"))}
 
     @app.get("/v1/sessions/{pk}")
     def get_session(pk: str, x_admin_token: str | None = Header(default=None)):

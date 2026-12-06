@@ -38,15 +38,17 @@ def clean_shield(nonce: str, text: bytes, bid: str) -> dict:
     return {
         "v": 1, "native": True, "nonce": nonce,
         "paths": {"n": 4, "access": "00a0", "svc_faccessat": "00a0", "svc_openat": "00a0",
-                  "stat": "00a0", "svc_fstatat": "00a0"},
+                  "stat": "00a0", "svc_fstatat": "00a0", "svc_statx": "00a0"},
         "mounts": {"svc": {"lines": 40, "hash": 7}, "stdio": {"lines": 40, "hash": 7}},
         "kernel_id": {"uname": "5.15.1", "svc_uname": "5.15.1", "uname_version": "#1 SMP",
                       "proc_version": "Linux version 5.15.1 (builder@host)"},
         "hooks": {"maps_tokens": 0, "maps_names": [], "rwx": 0, "anon_exec": 0, "sig_hits": 0, "unknown_so": 0,
                   "unknown_names": [], "maps_lines_svc": 900, "maps_lines_stdio": 900, "threads": 30,
                   "bad_threads": 0, "lo_ports": 0, "patched": [], "prologues_checked": 16,
-                  "self_entry_diff": 0, "tracer_pid": 0},
-        "kernel": {"ksu_prctl_rc": -22, "ksu_reply": 0, "ksu_version": 0, "mountinfo_lines": 50,
+                  "self_entry_diff": 0, "tracer_pid": 0,
+                  "lib_pages": {"libc.so": {"pages": 250, "diff": 0, "inode_ok": True},
+                                "libart.so": {"pages": 2300, "diff": 0, "inode_ok": True}}},
+        "kernel": {"ksu_prctl_rc": -22, "ksu_reply": 0, "ksu_version": 0, "ksu_fds": 0, "mountinfo_lines": 50,
                    "overlay_on_system": 0, "tmpfs_on_system": 0, "root_tool_mounts": 0,
                    "selinux_context": "u:r:untrusted_app:s0:c1,c2", "selinux_enforce": "a"},
         "guard": {"runs": [3, 4], "text_bad": 0, "peer_bad": 0, "stalled": 0, "traced": 0,
@@ -54,7 +56,8 @@ def clean_shield(nonce: str, text: bytes, bid: str) -> dict:
         "proof": {"build_id": bid, "abi": "arm64-v8a", "text_len": len(text),
                   "hash": shield.expected_proof(text, base64.b64decode(nonce), regs)},
         "java": {"paths": "0000", "mounts": {"lines": 40, "hash": 7}, "os_version": "5.15.1",
-                 "xposed_class": False, "xposed_stack": 0, "bridge_native": True, "first_api": 33},
+                 "xposed_class": False, "xposed_stack": 0, "bridge_native": True, "first_api": 36},
+        "seccomp": {"mode": 2, "filters": 1, "sigsys_handler": False},
     }
 
 
@@ -139,6 +142,27 @@ class ShieldTest(unittest.TestCase):
         self.assertTrue({"SH_HOOK", "RT_CODE_PATCHED", "RT_TRACER_ATTACHED", "SH_PATH_DISAGREE", "SH_TAMPER",
                          "RT_XPOSED", "AT_FACTORY_KEYBOX"} <= codes)
 
+    def test_factory_key_is_normal_before_android_16(self):
+        sh = clean_shield(self.nonce, self.text, self.bid.hex())
+        sh["java"]["first_api"] = 35
+        r = self.run_eval(sh, nonce=self.nonce, kind="factory")
+        self.assertNotIn("AT_FACTORY_KEYBOX", self.codes(r))
+        self.assertEqual(r.summary["attestation_key"], "factory")
+
+    def test_current_kernelsu_interfaces_and_seccomp(self):
+        sh = clean_shield(self.nonce, self.text, self.bid.hex())
+        sh["kernel"].update(ksu_fds=1)
+        self.assertIn("SH_KERNELSU", self.codes(self.run_eval(sh, nonce=self.nonce)))
+        sh = clean_shield(self.nonce, self.text, self.bid.hex())
+        sh["seccomp"]["filters"] = 2
+        self.assertEqual(self.run_eval(sh, nonce=self.nonce).evidence, [("C", "SH_SECCOMP_EXTRA")])
+
+    def test_any_patched_page_in_a_system_library(self):
+        sh = clean_shield(self.nonce, self.text, self.bid.hex())
+        sh["hooks"]["lib_pages"]["libart.so"].update(diff=3)
+        sh["hooks"]["lib_pages"]["libc.so"].update(inode_ok=False)
+        self.assertTrue({"RT_CODE_PATCHED", "SH_PATH_DISAGREE"} <= self.codes(self.run_eval(sh, nonce=self.nonce)))
+
     def test_missing_shield_counts_only_for_shielded_versions(self):
         self.assertIn("SH_MISSING", self.codes(self.run_eval(None, version=6)))
         self.assertEqual(self.run_eval(None, version=5).evidence, [])
@@ -157,12 +181,26 @@ class TokenTest(unittest.TestCase):
         self.assertEqual(s.verify(t, install_id="i2", now=1100)["problem"], "issued to another install")
         self.assertFalse(Signer(b"x" * 32).verify(t, now=1100)["valid"])
 
-    def test_rewritten_outcome_does_not_verify(self):
+    def test_token_is_opaque_and_cannot_be_altered(self):
         s = Signer(SECRET)
         t = s.issue(session_pk="p1", install_id="i1", action="transfer", level=5, outcome="block", issued_at=1000)
-        body, mac = t.split(".")
-        forged = base64.urlsafe_b64encode(base64.urlsafe_b64decode(body + "==").replace(b'"block"', b'"allow"')).rstrip(b"=").decode()
-        self.assertEqual(s.verify(forged + "." + mac, now=1100)["problem"], "bad signature")
+        raw = base64.urlsafe_b64decode(t[3:] + "==")
+        self.assertNotIn(b"block", raw)
+        self.assertNotIn(b"transfer", raw)
+        flipped = bytearray(raw)
+        flipped[20] ^= 1
+        forged = "v2." + base64.urlsafe_b64encode(bytes(flipped)).rstrip(b"=").decode()
+        self.assertFalse(s.verify(forged, now=1100)["valid"])
+        self.assertEqual(s.verify("v1.abc.def", now=1100)["problem"], "malformed token")
+
+    def test_token_is_bound_to_the_install_key(self):
+        s = Signer(SECRET)
+        t = s.issue(session_pk="p1", install_id="i1", action="transfer", level=1, outcome="allow",
+                    issued_at=1000, key_fp="aa" * 32)
+        self.assertTrue(s.verify(t, key_fp="aa" * 32, now=1001)["valid"])
+        self.assertEqual(s.verify(t, key_fp="bb" * 32, now=1001)["problem"], "issued to another install key")
+        unbound = s.issue(session_pk="p2", install_id="i1", action="transfer", level=1, outcome="allow", issued_at=1000)
+        self.assertEqual(s.verify(unbound, key_fp="aa" * 32, now=1001)["problem"], "not bound to an attested key")
 
     def test_consume_makes_it_single_use(self):
         s = Signer(SECRET)
@@ -191,7 +229,8 @@ class ApiShieldTest(unittest.TestCase):
         self.assertTrue(v["valid"])
         self.assertEqual(v["outcome"], res["decision"]["outcome"])
         self.assertEqual(v["level"], res["decision"]["level"])
-        _, bad = call(app, "POST", "/v1/verify-token", {"token": token[:-2] + "AA"})
+        self.assertFalse(v["key_bound"])        # the test payload carries no attestation
+        _, bad = call(app, "POST", "/v1/verify-token", {"token": token[:-4] + ("AAAA" if not token.endswith("AAAA") else "BBBB")})
         self.assertFalse(bad["valid"])
 
     def test_minimal_responses_hide_the_reasons(self):
@@ -208,3 +247,39 @@ class ApiShieldTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KeyKindTest(unittest.TestCase):
+    def cert(self, name, issuer_name, key, signer, ext_oid=None, days=3650):
+        import datetime as dt
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.x509.oid import NameOID
+        b = (x509.CertificateBuilder()
+             .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)]))
+             .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, issuer_name)]))
+             .public_key(key.public_key()).serial_number(x509.random_serial_number())
+             .not_valid_before(dt.datetime(2025, 1, 1)).not_valid_after(dt.datetime(2025, 1, 1) + dt.timedelta(days=days)))
+        if ext_oid:
+            b = b.add_extension(x509.UnrecognizedExtension(x509.ObjectIdentifier(ext_oid), b"\x30\x00"), critical=False)
+        return b.sign(signer, hashes.SHA256())
+
+    def chain(self, ext_oid=None, issuer="Root"):
+        from cryptography.hazmat.primitives.asymmetric import ec
+        k = [ec.generate_private_key(ec.SECP256R1()) for _ in range(3)]
+        root = self.cert("Root", "Root", k[2], k[2])
+        att = self.cert("Attestation Key", issuer, k[1], k[2], ext_oid)
+        leaf = self.cert("Android Keystore Key", "Attestation Key", k[0], k[1])
+        return [leaf, att, root]
+
+    def test_provisioning_extension_marks_rkp(self):
+        from trustpoc.attestation import key_kind
+        self.assertEqual(key_kind(self.chain("1.3.6.1.4.1.11129.2.1.30")), "rkp")
+        self.assertEqual(key_kind(self.chain()), "factory")
+        self.assertEqual(key_kind(self.chain(issuer="Droid CA3")), "rkp")
+
+    def test_bundled_roots_include_the_2026_root(self):
+        from cryptography import x509
+        pem = (Path(__file__).resolve().parents[1] / "data" / "attestation_roots" / "google_roots.pem").read_bytes()
+        names = [c.subject.rfc4514_string() for c in x509.load_pem_x509_certificates(pem)]
+        self.assertTrue(any("Key Attestation CA1" in n for n in names))

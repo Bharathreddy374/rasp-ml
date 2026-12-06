@@ -35,6 +35,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -219,7 +220,7 @@ static void sec_paths(sb_t *s) {
                     "/system/app/Superuser.apk|/system/etc/init/magisk.rc|/dev/zygisk|/data/local/tmp/frida-server");
     const char *p[32];
     int n = obf_split(list.m(), p, 32);
-    char m_access[33], m_svc_access[33], m_svc_open[33], m_stat[33], m_svc_stat[33];
+    char m_access[33], m_svc_access[33], m_svc_open[33], m_stat[33], m_svc_stat[33], m_svc_statx[33];
     for (int i = 0; i < n; i++) {
         errno = 0;
         long r = access(p[i], F_OK);
@@ -235,11 +236,15 @@ static void sec_paths(sb_t *s) {
         m_stat[i] = code_of(r, errno);
         r = sys4(__NR_newfstatat, AT_FDCWD, (long) p[i], (long) &st, 0);
         m_svc_stat[i] = code_of(r, (int) -r);
+        /* statx: a newer syscall that hiders patching only the classic stat family miss */
+        alignas(8) unsigned char stx[256];
+        r = sys6(__NR_statx, AT_FDCWD, (long) p[i], 0, 0x7ff /* STATX_BASIC_STATS */, (long) stx, 0);
+        m_svc_statx[i] = code_of(r, (int) -r);
     }
-    m_access[n] = m_svc_access[n] = m_svc_open[n] = m_stat[n] = m_svc_stat[n] = 0;
+    m_access[n] = m_svc_access[n] = m_svc_open[n] = m_stat[n] = m_svc_stat[n] = m_svc_statx[n] = 0;
     sb_add(s, "\"paths\":{\"n\":%d,\"access\":\"%s\",\"svc_faccessat\":\"%s\",\"svc_openat\":\"%s\","
-              "\"stat\":\"%s\",\"svc_fstatat\":\"%s\"}",
-           n, m_access, m_svc_access, m_svc_open, m_stat, m_svc_stat);
+              "\"stat\":\"%s\",\"svc_fstatat\":\"%s\",\"svc_statx\":\"%s\"}",
+           n, m_access, m_svc_access, m_svc_open, m_stat, m_svc_stat, m_svc_statx);
 }
 
 /* The mount table read through raw syscalls and through stdio: a hook that hides Magisk / KSU
@@ -332,6 +337,75 @@ static int dl_cb(struct dl_phdr_info *info, size_t, void *data) {
     return 0;
 }
 
+/* Every 4 KB page of a library's executable segment in memory vs the same bytes in its file,
+ * read through raw syscalls. Catches inline hooks wherever they are (Frida Interceptor, Dobby,
+ * ShadowHook...), whatever the hooking tool calls its threads or files. The mapped file's
+ * device + inode must also match the file opened by path, or the path was redirected. */
+typedef struct { const char *want[6]; int nwant; sb_t *s; int written; } libscan_t;
+
+static int maps_inode(uintptr_t addr, unsigned long *dev_major, unsigned long *dev_minor, unsigned long *ino) {
+    FILE *f = fopen(OBF("/proc/self/maps"), "re");
+    if (!f) return 0;
+    char line[1024];
+    int ok = 0;
+    while (fgets(line, sizeof line, f)) {
+        unsigned long a, b, off, maj, min, in;
+        if (sscanf(line, "%lx-%lx %*s %lx %lx:%lx %lu", &a, &b, &off, &maj, &min, &in) == 6 && addr >= a && addr < b) {
+            *dev_major = maj; *dev_minor = min; *ino = in; ok = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return ok;
+}
+
+static int libscan_cb(struct dl_phdr_info *info, size_t, void *data) {
+    libscan_t *ls = (libscan_t *) data;
+    if (!info->dlpi_name || info->dlpi_name[0] != '/') return 0;
+    const char *b = strrchr(info->dlpi_name, '/');
+    b = b ? b + 1 : info->dlpi_name;
+    int match = 0;
+    for (int i = 0; i < ls->nwant && !match; i++) match = !strcmp(b, ls->want[i]);
+    if (!match) return 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
+        const uint8_t *mem = (const uint8_t *) (info->dlpi_addr + ph->p_vaddr);
+        size_t len = ph->p_filesz;
+        int fd = svc_open(info->dlpi_name, O_RDONLY);
+        long pages = -1, diff = -1;
+        int inode_ok = -1;
+        if (fd >= 0) {
+            struct stat st;
+            unsigned long maj, min, ino;
+            if (sys4(__NR_fstat, fd, (long) &st, 0, 0) == 0 && maps_inode((uintptr_t) mem, &maj, &min, &ino))
+                inode_ok = st.st_ino == ino && major(st.st_dev) == maj && minor(st.st_dev) == min;
+            uint8_t *buf = (uint8_t *) malloc(65536);
+            if (buf) {
+                pages = 0; diff = 0;
+                for (size_t off = 0; off < len; off += 65536) {
+                    size_t want = len - off < 65536 ? len - off : 65536;
+                    long got = sys4(__NR_pread64, fd, (long) buf, (long) want, (long) (ph->p_offset + off));
+                    if (got != (long) want) { diff = -1; break; }
+                    for (size_t pg = 0; pg < want; pg += 4096) {
+                        size_t n = want - pg < 4096 ? want - pg : 4096;
+                        pages++;
+                        if (memcmp(mem + off + pg, buf + pg, n) != 0) diff++;
+                    }
+                }
+                free(buf);
+            }
+            svc_close(fd);
+        }
+        sb_add(ls->s, "%s", ls->written++ ? "," : "");
+        sb_str(ls->s, b);
+        sb_add(ls->s, ":{\"pages\":%ld,\"diff\":%ld,\"inode_ok\":%s}", pages, diff,
+               inode_ok < 0 ? "null" : inode_ok ? "true" : "false");
+        break;
+    }
+    return 0;
+}
+
 /* Safe read of our own memory: a page that faults returns an error instead of crashing. */
 static long self_read(uintptr_t addr, void *buf, size_t n) {
     struct iovec local = {buf, n}, remote = {(void *) addr, n};
@@ -394,8 +468,10 @@ static void sec_hooks(sb_t *s) {
             int x = m.perms[2] == 'x';
             if (x && m.perms[1] == 'w') rwx++;
             int anonymous = !m.path[0] || !strncmp(m.path, anon, 6) || !strncmp(m.path, memfd, 7);
-            if (x && anonymous && !strstr(m.path, jit)) {
-                anon_x++;
+            if (x && anonymous) {
+                /* ART's JIT cache is normal executable anonymous memory, so it is not counted -
+                 * but it is still scanned: hooking agents name their own memory "jit-cache". */
+                if (!strstr(m.path, jit)) anon_x++;
                 /* scan up to 32 MB per region, 128 MB in total */
                 if (cbuf && m.perms[0] == 'r') {
                     size_t len = m.end - m.start;
@@ -518,6 +594,16 @@ static void sec_hooks(sb_t *s) {
     }
     sb_add(s, "\"self_entry_diff\":%ld,", self_entry);
 
+    /* 5b. whole executable segments of the libraries hooks target */
+    auto libs_s = OBF("libc.so|libart.so|libdl.so|libm.so|liblog.so|libbinder.so");
+    libscan_t ls;
+    ls.nwant = obf_split(libs_s.m(), ls.want, 6);
+    ls.s = s;
+    ls.written = 0;
+    sb_add(s, "\"lib_pages\":{");
+    dl_iterate_phdr(libscan_cb, &ls);
+    sb_add(s, "},");
+
     /* 6. a debugger / tracer attached (ptrace-based tools, Frida in some modes) */
     sb_add(s, "\"tracer_pid\":%d}", tracer_pid());
 }
@@ -530,6 +616,32 @@ static void sec_kernel(sb_t *s) {
     uint32_t reply = 0;
     long rc = sys6(__NR_prctl, (long) 0xDEADBEEF, 2, (long) &ver, 0, (long) &reply, 0);
     sb_add(s, "\"kernel\":{\"ksu_prctl_rc\":%ld,\"ksu_reply\":%u,\"ksu_version\":%d,", rc, reply, ver);
+
+    /* Current KernelSU hands its driver out through reboot() with magic numbers - but Android's
+     * app seccomp filter kills any app that calls reboot() (SIGSYS), so that interface cannot be
+     * probed from an app process. What an app can see is a driver descriptor already open in it. */
+    /* KernelSU driver descriptors already open in this process ([ksu_driver], [ksu_fdwrapper]) */
+    int ksu_fds = 0;
+    auto fd_dir = OBF("/proc/self/fd");
+    auto ksu_tag = OBF("[ksu_");
+    int dfd = svc_open(fd_dir, O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) {
+        char dbuf[4096];
+        long nr;
+        while ((nr = sys4(__NR_getdents64, dfd, (long) dbuf, sizeof dbuf, 0)) > 0) {
+            for (long off = 0; off < nr;) {
+                struct ld64 { uint64_t ino; int64_t off; unsigned short reclen; unsigned char type; char name[]; };
+                auto *d = (struct ld64 *) (dbuf + off);
+                off += d->reclen;
+                if (d->name[0] < '0' || d->name[0] > '9') continue;
+                char link[256];
+                long l = sys4(__NR_readlinkat, dfd, (long) d->name, (long) link, sizeof link - 1);
+                if (l > 0) { link[l] = 0; if (strstr(link, ksu_tag)) ksu_fds++; }
+            }
+        }
+        svc_close(dfd);
+    }
+    sb_add(s, "\"ksu_fds\":%d,", ksu_fds);
 
     /* mount table anomalies in mountinfo: module overlays and root tools' tmpfs / sources */
     const size_t cap = 512 * 1024;
@@ -582,6 +694,25 @@ static void sec_kernel(sb_t *s) {
     sb_add(s, ",\"selinux_enforce\":\"%s\"}", e > 0 ? (enf[0] == '1' ? "1" : "0") : (e == -EACCES ? "a" : "e"));
 }
 
+/* ======================= Layer 2: syscall interception ======================= */
+
+/* A seccomp filter with user notification lets another process answer even raw syscalls, which
+ * would make the libc / syscall / Java paths agree on a lie. Report the filter count and the
+ * caught-signal mask; the server knows what is normal (zygote installs one filter). */
+static void sec_seccomp(sb_t *s) {
+    char buf[2048];
+    int mode = -1, filters = -1;
+    unsigned long long sigcgt = 0;
+    if (svc_slurp(OBF("/proc/self/status"), buf, sizeof buf) > 0) {
+        char *p;
+        if ((p = strstr(buf, OBF("Seccomp:")))) mode = atoi(p + 8);
+        if ((p = strstr(buf, OBF("Seccomp_filters:")))) filters = atoi(p + 16);
+        if ((p = strstr(buf, OBF("SigCgt:")))) sigcgt = strtoull(p + 7, NULL, 16);
+    }
+    sb_add(s, "\"seccomp\":{\"mode\":%d,\"filters\":%d,\"sigsys_handler\":%s}",
+           mode, filters, (sigcgt >> 30) & 1 ? "true" : "false");
+}
+
 /* ======================= Layer 5: proof of code ======================= */
 
 /* regions: pairs (position 0..65535 within the code segment, length). The server sends them. */
@@ -625,16 +756,16 @@ static jstring shield_report(JNIEnv *env, jclass, jbyteArray jnonce, jintArray j
     if (!s.buf) return NULL;
     sb_add(&s, "{\"v\":1,");
 
-    section_fn secs[6] = {sec_paths, sec_mounts, sec_kernel_id, sec_hooks, sec_kernel, sec_guard};
+    section_fn secs[7] = {sec_paths, sec_mounts, sec_kernel_id, sec_hooks, sec_kernel, sec_guard, sec_seccomp};
     uint32_t seed = (uint32_t) SHIELD_SEED;
-    for (int i = 5; i > 0; i--) {  /* Fisher-Yates with the build seed */
+    for (int i = 6; i > 0; i--) {  /* Fisher-Yates with the build seed */
         seed = seed * 1103515245u + 12345u;
         int j = (int) ((seed >> 8) % (uint32_t) (i + 1));
         section_fn t = secs[i];
         secs[i] = secs[j];
         secs[j] = t;
     }
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         secs[i](&s);
         sb_add(&s, ",");
     }

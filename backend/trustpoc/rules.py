@@ -85,6 +85,7 @@ REASONS = {
     "SH_RWX_MEMORY": "Writable and executable memory in the app process.",
     "SH_GUARD_STALLED": "One of the app's guard threads stopped running.",
     "SH_TMPFS_ON_SYSTEM": "A tmpfs is mounted over a system path.",
+    "SH_SECCOMP_EXTRA": "Extra seccomp filters on the app (system calls may be intercepted).",
     "AT_FACTORY_KEYBOX": "Factory attestation key on a device that must use remotely provisioned keys (likely a leaked keybox).",
     # ML
     "ML_RISK": "The ML model scored a higher risk than the rules.",

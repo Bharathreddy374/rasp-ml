@@ -32,7 +32,8 @@ from pathlib import Path
 
 N_REGIONS = 8
 KSU_REPLY = 0xDEADBEEF
-NATIVE_METHODS = ("access", "svc_faccessat", "svc_openat", "stat", "svc_fstatat")
+NATIVE_METHODS = ("access", "svc_faccessat", "svc_openat", "stat", "svc_fstatat", "svc_statx")
+RKP_REQUIRED_FROM_API = 36   # Google requires remotely provisioned attestation keys for devices launched on Android 16+
 KERNEL_ROOT_TOKENS = ("ksu", "kernelsu", "apatch", "magisk")
 
 
@@ -199,6 +200,14 @@ def _hooks(sh: dict, r: ShieldResult) -> None:
     svc, stdio = _i(h, "maps_lines_svc"), _i(h, "maps_lines_stdio")
     if svc and stdio and abs(svc - stdio) > 3:
         r.add("B", "SH_PATH_DISAGREE", f"/proc/self/maps has {svc} lines via syscall but {stdio} via stdio (a filtering hook)")
+    # whole-library check: every page of libc / libart / libdl / our own code vs the file on disk
+    libs = h.get("lib_pages") if isinstance(h.get("lib_pages"), dict) else {}
+    patched_libs = {n: _i(v, "diff") for n, v in libs.items() if isinstance(v, dict) and _i(v, "diff") > 0}
+    if patched_libs:
+        r.add("B", "RT_CODE_PATCHED", f"code pages differ from the file on disk: {patched_libs}")
+    moved = [n for n, v in libs.items() if isinstance(v, dict) and v.get("inode_ok") is False]
+    if moved:
+        r.add("B", "SH_PATH_DISAGREE", f"the file behind the mapped code of {moved} is not the one mapped (redirected path)")
     if _i(h, "unknown_so"):
         r.add("C", "SH_HIDDEN_LIBRARY", f"executable libraries the linker does not know: {h.get('unknown_names')}")
     if _i(h, "rwx"):
@@ -207,6 +216,18 @@ def _hooks(sh: dict, r: ShieldResult) -> None:
         r.add("B", "RT_XPOSED", "Xposed classes or frames visible from Java")
     if j.get("bridge_native") is False:
         r.add("B", "SH_HOOK", "the native bridge methods are no longer native (hooked from Java)")
+
+
+def _seccomp(sh: dict, r: ShieldResult) -> None:
+    """A seccomp filter with user notification lets a supervisor answer even raw syscalls, which
+    defeats the libc-vs-syscall comparison. Apps start with exactly one filter (zygote's).
+    (A SIGSYS handler alone means nothing: Android's crash handler installs one in every app.)"""
+    sc = sh.get("seccomp")
+    if not isinstance(sc, dict):
+        return
+    r.summary["seccomp_filters"] = sc.get("filters")
+    if _i(sc, "filters") > 1:
+        r.add("C", "SH_SECCOMP_EXTRA", f"{_i(sc, 'filters')} seccomp filters on the app (zygote installs one)")
 
 
 def _guards(sh: dict, r: ShieldResult) -> None:
@@ -226,7 +247,9 @@ def _guards(sh: dict, r: ShieldResult) -> None:
 def _kernel(sh: dict, r: ShieldResult, first_api: int | None, chain_kind: str | None) -> None:
     k = sh.get("kernel") or {}
     if _i(k, "ksu_reply") == KSU_REPLY:
-        r.add("B", "SH_KERNELSU", f"KernelSU answered its prctl (version {_i(k, 'ksu_version')})")
+        r.add("B", "SH_KERNELSU", f"KernelSU answered its legacy prctl (version {_i(k, 'ksu_version')})")
+    if _i(k, "ksu_fds"):
+        r.add("B", "SH_KERNELSU", f"{_i(k, 'ksu_fds')} KernelSU driver descriptors open in the app")
     if _i(k, "overlay_on_system") or _i(k, "root_tool_mounts"):
         r.add("B", "DV_ROOT_MOUNTS", f"module overlays on system: {_i(k, 'overlay_on_system')}, "
                                      f"root-tool mounts: {_i(k, 'root_tool_mounts')}")
@@ -237,10 +260,13 @@ def _kernel(sh: dict, r: ShieldResult, first_api: int | None, chain_kind: str | 
         r.add("B", "SH_SELINUX_DOMAIN", f"app runs in SELinux domain {ctx!r}")
     if k.get("selinux_enforce") == "0":
         r.add("B", "DV_SELINUX_NOT_ENFORCING", "SELinux enforce = 0")
-    # A device that launched on Android 13+ must use remotely provisioned attestation keys; a
+    # A device that launched on Android 16+ must use remotely provisioned attestation keys; a
     # factory-keybox chain on such a device usually means a leaked keybox (attestation spoofing).
+    # Below API 36 RKP was optional, so a factory key there is normal. The launch level is
+    # reported by the app, so an attacker can claim an older one: the factory-key share per
+    # model in the fleet data is what catches that.
     if chain_kind == "factory":
-        if first_api is not None and first_api >= 33:
+        if first_api is not None and first_api >= RKP_REQUIRED_FROM_API:
             r.add("B", "AT_FACTORY_KEYBOX", f"factory attestation key on a device that launched with API {first_api}")
         r.summary["attestation_key"] = "factory"
     elif chain_kind:
@@ -290,6 +316,7 @@ def evaluate(sh: dict | None, *, app_version: int, config: dict, secret: bytes, 
     _paths(sh, r)
     _mounts_and_kernel_id(sh, r)
     _hooks(sh, r)
+    _seccomp(sh, r)
     _guards(sh, r)
     _kernel(sh, r, first_api if first_api > 0 else None, chain_kind)
     _proof(sh, r, secret, builds, attested_nonce)

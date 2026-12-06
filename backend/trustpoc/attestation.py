@@ -35,6 +35,9 @@ from . import der
 log = logging.getLogger(__name__)
 
 KEY_DESCRIPTION_OID = x509.ObjectIdentifier("1.3.6.1.4.1.11129.2.1.17")
+# Remotely provisioned attestation keys carry a provisioning-info extension on the certificate
+# that issued the leaf (it also reports how many certs the device was issued recently).
+PROVISIONING_INFO_OID = x509.ObjectIdentifier("1.3.6.1.4.1.11129.2.1.30")
 REVOCATION_URL = "https://android.googleapis.com/attestation/status"
 ROOTS_URL = "https://android.googleapis.com/attestation/root"
 REVOCATION_TTL_S = 6 * 3600
@@ -238,6 +241,16 @@ def verify_chain(chain_b64: list[str], store: TrustStore) -> ChainResult:
     except Exception as exc:  # noqa: BLE001
         res.errors.append(f"chain does not verify: {type(exc).__name__}")
     res.root_trusted = _spki(certs[-1]) in store.root_keys
+    if len(certs) > 1:
+        res.key_kind = key_kind(certs)
+        # Factory chains may legitimately contain expired certificates (keyboxes are long-lived
+        # and Google says to keep trusting them unless revoked). Remotely provisioned chains are
+        # short-lived by design: an expired one is a replayed or extracted chain.
+        if res.key_kind == "rkp":
+            now = datetime.now(timezone.utc)
+            if any(not (c.not_valid_before_utc <= now <= c.not_valid_after_utc) for c in certs[:-1]):
+                res.chain_valid = False
+                res.errors.append("remotely provisioned chain contains an expired certificate")
 
     revoked = store.revocations()
     if revoked is not None:
@@ -248,7 +261,6 @@ def verify_chain(chain_b64: list[str], store: TrustStore) -> ChainResult:
     res.key_fp = hashlib.sha256(_spki(certs[0])).hexdigest()
     if len(certs) > 1:
         res.ca_fp = hashlib.sha256(certs[1].public_bytes(serialization.Encoding.DER)).hexdigest()
-        res.key_kind = key_kind(certs)
     try:
         ext = certs[0].extensions.get_extension_for_oid(KEY_DESCRIPTION_OID)
         parse_key_description(ext.value.value, res)
@@ -260,19 +272,24 @@ def verify_chain(chain_b64: list[str], store: TrustStore) -> ChainResult:
 
 
 def key_kind(certs: list) -> str:
-    """'rkp' when the attestation key was remotely provisioned (short-lived, issued under Google's
-    "Droid CA" intermediates), 'factory' when it is a long-lived key injected at the factory - the
-    kind that leaks as "keyboxes" and is used to spoof attestation on rooted phones."""
-    def names(c):
-        return f"{c.subject.rfc4514_string()} {c.issuer.rfc4514_string()}"
-    if any("Droid CA" in names(c) for c in certs[1:]):
+    """'rkp' when the attestation key was remotely provisioned, 'factory' when it is a long-lived
+    key injected at the factory - the kind that leaks as "keyboxes" and is used to spoof
+    attestation on rooted phones.
+
+    Primary signal: the provisioning-info extension that Google's RKP backend puts on the
+    attestation key certificate. Issuer names ("Droid CA") are only a fallback: spoofing tools
+    check for exactly that string, so it is easy to imitate."""
+    for c in certs[1:]:
+        try:
+            c.extensions.get_extension_for_oid(PROVISIONING_INFO_OID)
+            return "rkp"
+        except x509.ExtensionNotFound:
+            continue
+        except Exception:  # noqa: BLE001
+            continue
+    if any("Droid CA" in c.issuer.rfc4514_string() for c in certs[1:]):
         return "rkp"
-    try:
-        att = certs[1]
-        days = (att.not_valid_after_utc - att.not_valid_before_utc).days
-    except Exception:  # noqa: BLE001
-        return "factory"
-    return "rkp" if days <= 400 else "factory"
+    return "factory"
 
 
 def signature_valid(public_key, data: bytes, signature_b64: str | None) -> bool | None:
